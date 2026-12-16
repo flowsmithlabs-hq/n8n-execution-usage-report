@@ -1,0 +1,403 @@
+{
+  "name": "n8n execution usage report: runs per workflow, month-end projection and limit warning by email",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "weeks",
+              "triggerAtDay": [
+                1
+              ],
+              "triggerAtHour": 8
+            }
+          ]
+        }
+      },
+      "id": "cffb697a-3e5d-5fb9-b2d8-3c94509e4a0a",
+      "name": "Every Monday at 08:00",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        100
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "9bdee622-4393-595c-83e5-3ec5e676c7d7",
+      "name": "Run report now",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "raw",
+        "jsonOutput": "{\n  \"instance_name\": \"My n8n\",\n  \"editor_url\": \"https://n8n.example.com\",\n  \"email_to\": \"PUT_RECIPIENT_EMAIL_HERE\",\n  \"email_from\": \"PUT_SENDER_EMAIL_HERE\",\n  \"monthly_execution_limit\": 2500,\n  \"billing_cycle_start_day\": 1,\n  \"warn_at_percent\": 80,\n  \"max_runs_to_read\": 10000,\n  \"top_workflows\": 10,\n  \"ignore_workflows\": [],\n  \"email_only_when_warning\": false\n}",
+        "options": {}
+      },
+      "id": "a044817b-c33f-5ed8-b6d6-2e89e46bfa49",
+      "name": "Settings",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        220,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "filters": {},
+        "requestOptions": {},
+        "returnAll": true
+      },
+      "id": "9688b3b8-8329-543b-9dcc-44cb380ee7e5",
+      "name": "Get all workflows",
+      "type": "n8n-nodes-base.n8n",
+      "typeVersion": 1,
+      "position": [
+        440,
+        200
+      ],
+      "credentials": {
+        "n8nApi": {
+          "id": "",
+          "name": "n8n account"
+        }
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "url": "={{ $('Settings').first().json.editor_url.replace(/\\/+$/, '') }}/api/v1/executions",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "n8nApi",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "limit",
+              "value": "250"
+            }
+          ]
+        },
+        "options": {
+          "pagination": {
+            "pagination": {
+              "parameters": {
+                "parameters": [
+                  {
+                    "type": "qs",
+                    "name": "cursor",
+                    "value": "={{ $response.body.nextCursor }}"
+                  }
+                ]
+              },
+              "paginationCompleteWhen": "other",
+              "completeExpression": "={{ !$response.body.nextCursor || !($response.body.data || []).length || new Date(($response.body.data || []).at(-1).startedAt || 0).getTime() < Date.now() - 32 * 86400000 }}",
+              "limitPagesFetched": true,
+              "maxRequests": "={{ Math.max(1, Math.ceil(Number($('Settings').first().json.max_runs_to_read || 10000) / 250)) }}",
+              "requestInterval": 200
+            }
+          }
+        }
+      },
+      "id": "4e2afbe5-8ea5-524b-a5be-6e63818a69a6",
+      "name": "Get runs of this cycle",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        660,
+        200
+      ],
+      "credentials": {
+        "n8nApi": {
+          "id": "",
+          "name": "n8n account"
+        }
+      },
+      "executeOnce": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// Count runs per workflow in the current billing cycle and project the month-end total. Pure rules, no AI.\nconst s = $('Settings').first().json;\nconst now = $now;\nconst startDay = Math.max(1, Math.min(28, Number(s.billing_cycle_start_day) || 1));\nlet cycleStart = now.set({ day: startDay }).startOf('day');\nif (cycleStart > now) cycleStart = cycleStart.minus({ months: 1 });\nconst cycleEnd = cycleStart.plus({ months: 1 });\nconst cycleDays = cycleEnd.diff(cycleStart, 'days').days;\nconst elapsedDays = Math.max(now.diff(cycleStart, 'days').days, 1 / 24);\nconst limit = Number(s.monthly_execution_limit) || 0;\nconst editor = String(s.editor_url || '').replace(/\\/+$/, '');\nconst ignore = (s.ignore_workflows || []).map(x => String(x).toLowerCase());\nconst real = items => items.map(i => i.json).filter(j => j && j.id !== undefined);\n\nconst workflows = real($('Get all workflows').all());\nconst byId = Object.fromEntries(workflows.map(w => [String(w.id), w]));\nconst ignored = w => w && (ignore.includes(String(w.id).toLowerCase()) || ignore.includes(String(w.name).toLowerCase()));\n\nconst allRuns = $('Get runs of this cycle').all().flatMap(i => i.json.data || []).filter(r => r && r.id !== undefined);\nconst maxRead = Number(s.max_runs_to_read) || 10000;\nconst startedMs = r => new Date(r.startedAt || r.createdAt || 0).getTime();\nconst cs = cycleStart.toMillis();\nconst runs = allRuns.filter(r => startedMs(r) >= cs && !ignored(byId[String(r.workflowId)]));\nconst oldestRead = allRuns.length ? Math.min(...allRuns.map(startedMs)) : null;\nconst truncated = allRuns.length >= maxRead && oldestRead !== null && oldestRead > cs;\n\n// Manual test runs are listed apart: n8n Cloud does not bill them. Sub-workflow runs (mode \"integrated\") are shown apart too.\nconst kind = r => r.mode === 'manual' ? 'manual' : r.mode === 'integrated' ? 'sub' : 'production';\nconst per = {};\nconst day = {};\nconst tot = { production: 0, manual: 0, sub: 0, failed: 0 };\nfor (const r of runs) {\n  const id = String(r.workflowId);\n  const w = per[id] ||= { id, production: 0, manual: 0, sub: 0, failed: 0, last7: 0 };\n  const k = kind(r);\n  w[k] += 1; tot[k] += 1;\n  if (r.status === 'error' || r.status === 'crashed') { w.failed += 1; tot.failed += 1; }\n  if (k === 'production') {\n    if (startedMs(r) >= now.minus({ days: 7 }).toMillis()) w.last7 += 1;\n    const d = DateTime.fromMillis(startedMs(r), { zone: now.zone }).toISODate();\n    day[d] = (day[d] || 0) + 1;\n  }\n}\n\n// How often each schedule fires in a 30-day month, to spot polling that burns runs.\nconst perMonth = rule => {\n  let n = 0;\n  for (const iv of (rule && rule.interval) || []) {\n    const f = iv.field || 'days';\n    const every = Number(iv[f + 'Interval'] || iv.interval || 1) || 1;\n    if (f === 'seconds') n += 2592000 / every;\n    else if (f === 'minutes') n += 43200 / every;\n    else if (f === 'hours') n += 720 / every;\n    else if (f === 'days') n += 30 / every;\n    else if (f === 'weeks') n += 30 / 7 / every * Math.max(1, (iv.triggerAtDay || [1]).length);\n    else if (f === 'months') n += 1 / every;\n  }\n  return Math.round(n);\n};\nconst schedInfo = w => {\n  const nodes = (w && w.nodes) || [];\n  const sch = nodes.filter(n => n.type === 'n8n-nodes-base.scheduleTrigger' && !n.disabled);\n  const poll = nodes.filter(n => !n.disabled && n.parameters && n.parameters.pollTimes);\n  return { schedule_runs_per_month: sch.reduce((a, n) => a + perMonth(n.parameters.rule), 0), polling_trigger: poll.length > 0 };\n};\n\nconst projected = Math.round(tot.production / elapsedDays * cycleDays);\nconst pct = limit ? Math.round(tot.production / limit * 100) : null;\nconst projPct = limit ? Math.round(projected / limit * 100) : null;\nconst warnAt = Number(s.warn_at_percent) || 80;\nconst status = !limit ? 'no limit set' : tot.production >= limit ? 'over the limit' : projPct >= 100 ? 'on track to go over' : projPct >= warnAt ? 'close to the limit' : 'fine';\nlet runOutDate = null;\nif (limit && tot.production < limit && projected > limit) {\n  const perDay = tot.production / elapsedDays;\n  runOutDate = cycleStart.plus({ days: limit / perDay }).toFormat('d LLL');\n}\n\nconst list = Object.values(per).map(w => {\n  const wf = byId[w.id] || {};\n  const si = schedInfo(wf);\n  const tips = [];\n  if (si.schedule_runs_per_month >= 1440) tips.push(`Its schedule fires about ${si.schedule_runs_per_month.toLocaleString('en-US')} times a month. If hourly is enough, that drops to 720.`);\n  if (si.polling_trigger) tips.push('It uses a polling trigger. A webhook trigger, where the app offers one, only runs when something happens.');\n  if (w.production && w.failed / (w.production + w.sub) >= 0.2) tips.push(`${w.failed} of its runs failed. Failed runs count too, so fixing it saves runs.`);\n  if (wf.settings && wf.settings.saveDataSuccessExecution === 'none') tips.push('Successful runs of this workflow are not saved, so the real count is higher than shown here.');\n  return { ...w, name: wf.name || `Deleted workflow ${w.id}`, active: !!wf.active, share: tot.production ? Math.round(w.production / tot.production * 100) : 0,\n           link: wf.id && editor ? `${editor}/workflow/${wf.id}` : '', ...si, tips };\n}).sort((a, b) => b.production - a.production || b.sub - a.sub || a.name.localeCompare(b.name));\n\nconst notSaved = workflows.filter(w => !ignored(w) && w.settings && w.settings.saveDataSuccessExecution === 'none' && !per[String(w.id)]).map(w => w.name);\nconst days = [];\nfor (let d = now.minus({ days: 13 }).startOf('day'); d <= now; d = d.plus({ days: 1 })) {\n  days.push({ date: d.toFormat('ccc d LLL'), runs: day[d.toISODate()] || 0 });\n}\n\nreturn [{ json: {\n  instance_name: s.instance_name, generated_at: now.toFormat('yyyy-LL-dd HH:mm'),\n  cycle_start: cycleStart.toFormat('d LLL yyyy'), cycle_end: cycleEnd.minus({ days: 1 }).toFormat('d LLL yyyy'),\n  days_elapsed: Math.round(elapsedDays * 10) / 10, cycle_days: cycleDays,\n  limit, production_runs: tot.production, manual_runs: tot.manual, sub_workflow_runs: tot.sub, failed_runs: tot.failed,\n  percent_used: pct, projected_runs: projected, projected_percent: projPct, status, run_out_date: runOutDate,\n  warning: ['over the limit', 'on track to go over', 'close to the limit'].includes(status),\n  data_incomplete: truncated, runs_read: allRuns.length,\n  top: list.slice(0, Math.max(1, Number(s.top_workflows) || 10)), other_workflows: Math.max(0, list.length - (Number(s.top_workflows) || 10)),\n  not_saved_workflows: notSaved, days,\n} }];"
+      },
+      "id": "d081e0ad-bdfc-5951-bd67-edf8383d40e7",
+      "name": "Count runs and project the month",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        940,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "058e1085-5a18-511f-8111-a40cf1d0c55a",
+              "leftValue": "={{ $json.warning }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            },
+            {
+              "id": "304b058d-ab12-5885-ae2b-ef40ecccb019",
+              "leftValue": "={{ $('Settings').first().json.email_only_when_warning }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "false",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "or"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "46169aa1-3f91-5800-97d2-418a86eca524",
+      "name": "Send email?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1180,
+        200
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "413db18e-eeed-5862-80ca-9d1abe78a363",
+      "name": "No warning, no email",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1500,
+        380
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// One HTML email. Inline styles only, so it renders in Gmail and Outlook.\nconst r = $json;\nconst s = $('Settings').first().json;\nconst esc = t => String(t ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst n = x => Number(x || 0).toLocaleString('en-US');\nconst color = { 'fine': '#1a7f37', 'no limit set': '#555', 'close to the limit': '#b35900', 'on track to go over': '#c62828', 'over the limit': '#c62828' }[r.status];\nconst parts = [`<div style=\"font-family:Arial,sans-serif;font-size:14px;color:#222;max-width:720px\">`];\nparts.push(`<h2 style=\"margin:0 0 4px\">n8n usage: ${esc(r.instance_name)}</h2>`);\nparts.push(`<p style=\"color:#666;margin:0 0 16px\">Billing cycle ${esc(r.cycle_start)} to ${esc(r.cycle_end)}, day ${r.days_elapsed} of ${r.cycle_days}. Report made ${esc(r.generated_at)}.</p>`);\nif (r.limit) {\n  const w = Math.min(100, r.percent_used);\n  parts.push(`<p style=\"font-size:18px;margin:0 0 6px\"><b>${n(r.production_runs)}</b> of ${n(r.limit)} runs used (${r.percent_used}%). <span style=\"color:${color}\"><b>${esc(r.status)}</b></span></p>`\n    + `<div style=\"background:#eee;border-radius:4px;height:12px;width:100%;max-width:480px\"><div style=\"background:${color};height:12px;border-radius:4px;width:${w}%\"></div></div>`\n    + `<p>At this pace the cycle ends at about <b>${n(r.projected_runs)}</b> runs (${r.projected_percent}% of your limit).`\n    + (r.run_out_date ? ` You would reach the limit around <b>${esc(r.run_out_date)}</b>.` : '') + `</p>`);\n} else {\n  parts.push(`<p style=\"font-size:18px\"><b>${n(r.production_runs)}</b> production runs so far this cycle. At this pace about <b>${n(r.projected_runs)}</b> by the end of the cycle.</p>`);\n}\nparts.push(`<p style=\"color:#666\">Also this cycle: ${n(r.manual_runs)} manual test runs, ${n(r.sub_workflow_runs)} sub-workflow runs, ${n(r.failed_runs)} failed runs. Manual test runs are not in the totals above.</p>`);\nif (r.data_incomplete) parts.push(`<p style=\"color:#b35900\"><b>Incomplete:</b> only the newest ${n(r.runs_read)} runs were read, and they don't reach back to the start of the cycle. Raise max_runs_to_read in Settings.</p>`);\nparts.push(`<h3>Where the runs go</h3>`);\nif (!r.top.length) parts.push(`<p>No runs this cycle yet.</p>`);\nelse parts.push(`<table cellpadding=\"6\" style=\"border-collapse:collapse;width:100%\">`\n  + `<tr style=\"background:#f3f3f3;text-align:left\"><th>Workflow</th><th>Runs</th><th>Share</th><th>Last 7 days</th></tr>`\n  + r.top.map(w => `<tr style=\"border-top:1px solid #e5e5e5;vertical-align:top\"><td>`\n    + (w.link ? `<a href=\"${esc(w.link)}\">${esc(w.name)}</a>` : esc(w.name)) + (w.active ? '' : ' <span style=\"color:#999\">(not active)</span>')\n    + (w.tips.length ? `<br><span style=\"color:#666;font-size:13px\">${w.tips.map(esc).join('<br>')}</span>` : '')\n    + `</td><td>${n(w.production)}${w.sub ? `<br><span style=\"color:#999;font-size:12px\">+${n(w.sub)} as sub-workflow</span>` : ''}</td><td>${w.share}%</td><td>${n(w.last7)}</td></tr>`).join('')\n  + `</table>` + (r.other_workflows ? `<p style=\"color:#666\">${r.other_workflows} more workflows with fewer runs.</p>` : ''));\nconst max = Math.max(1, ...r.days.map(d => d.runs));\nparts.push(`<h3>Last 14 days</h3><table cellpadding=\"2\" style=\"border-collapse:collapse\">` + r.days.map(d =>\n  `<tr><td style=\"color:#666;font-size:12px;white-space:nowrap\">${esc(d.date)}</td><td><div style=\"background:#4a6cf7;height:10px;width:${Math.round(d.runs / max * 300)}px\"></div></td><td style=\"font-size:12px\">${n(d.runs)}</td></tr>`).join('') + `</table>`);\nif (r.not_saved_workflows.length) parts.push(`<p style=\"color:#666\">These workflows don't save successful runs, so they may be missing from the counts: ${esc(r.not_saved_workflows.join(', '))}.</p>`);\nparts.push(`<p style=\"color:#999;font-size:12px\">Read-only report: nothing in your instance was changed. Counts come from the runs n8n has saved, so runs that n8n already pruned are not included. Check your plan for exactly which runs it counts.</p></div>`);\nconst subject = (r.limit ? `n8n usage ${r.percent_used}% (${n(r.production_runs)}/${n(r.limit)})` : `n8n usage: ${n(r.production_runs)} runs`)\n  + (r.warning ? ` · ${r.status}` : '') + ` · ${r.instance_name}`;\nreturn [{ json: { subject, html: parts.join('\\n'), to: s.email_to, from: s.email_from } }];"
+      },
+      "id": "93089bc8-3b5d-53d0-8344-f0a468fd9e1d",
+      "name": "Build HTML report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1500,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "fromEmail": "={{ $json.from }}",
+        "toEmail": "={{ $json.to }}",
+        "subject": "={{ $json.subject }}",
+        "html": "={{ $json.html }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "id": "62f81eee-d22e-578c-8a8a-3f040aa9ac9f",
+      "name": "Email the report",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        1740,
+        200
+      ],
+      "credentials": {
+        "smtp": {
+          "id": "",
+          "name": "SMTP account"
+        }
+      },
+      "webhookId": "0a022d44-997a-561c-a5cd-58c3a8df1df2"
+    },
+    {
+      "parameters": {
+        "content": "## n8n execution usage report\n\n### How it works\nEvery Monday this workflow reads your n8n runs through the n8n API and counts them per workflow for the current billing cycle. It projects where you will end the month and compares that with your plan's execution limit, so you know before you hit it, not after.\n\nThe email shows the total and the projection, the workflows that use the most runs, a 14-day chart, and a tip next to each heavy workflow: schedules that fire every few minutes, polling triggers, and workflows whose failed runs also count. Manual test runs and sub-workflow runs are counted apart.\n\nIt is read-only and uses no AI.\n\n### Setup\n1. In n8n: **Settings → n8n API → Create an API key** (read scopes are enough). Add it as an n8n API credential (base URL `https://<your-n8n>/api/v1`) to **Get all workflows** and **Get runs of this cycle**.\n2. Add an SMTP credential to **Email the report**.\n3. In **Settings**, set `editor_url` (the address of your n8n, also used to read the runs), `monthly_execution_limit` (your plan's limit, 0 if none), `billing_cycle_start_day`, `email_to` and `email_from`. Run it once with **Run report now**, then publish it for the weekly run.\n\n### Customization\nSet `email_only_when_warning` to true to hear from it only when you are close to the limit. Swap the email for Slack or Telegram.\n\nMade by [Flowsmith Labs](https://flowsmithlabs.com).",
+        "height": 620,
+        "width": 640,
+        "color": 4
+      },
+      "id": "f4ca8509-0c14-579b-9563-20b9696c8e48",
+      "name": "Overview",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -760,
+        -60
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 1. Read runs\nAll workflows and the newest runs, through the n8n API. Read-only.",
+        "height": 620,
+        "width": 900,
+        "color": 7
+      },
+      "id": "fabb2735-f140-5242-9521-d018578f49d7",
+      "name": "Note collect",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -80,
+        -60
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 2. Count and project\nRuns per workflow this billing cycle, month-end projection, tips for heavy workflows.",
+        "height": 620,
+        "width": 560,
+        "color": 7
+      },
+      "id": "9adddea3-5677-5301-af65-0bd2728a1c15",
+      "name": "Note count",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        860,
+        -60
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 3. Report\nOne HTML email. Optional: only when close to the limit.",
+        "height": 620,
+        "width": 720,
+        "color": 7
+      },
+      "id": "8a556e1f-2911-5c05-b3ea-ff651cda158e",
+      "name": "Note send",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1460,
+        -60
+      ]
+    }
+  ],
+  "connections": {
+    "Every Monday at 08:00": {
+      "main": [
+        [
+          {
+            "node": "Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run report now": {
+      "main": [
+        [
+          {
+            "node": "Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Settings": {
+      "main": [
+        [
+          {
+            "node": "Get all workflows",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get all workflows": {
+      "main": [
+        [
+          {
+            "node": "Get runs of this cycle",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get runs of this cycle": {
+      "main": [
+        [
+          {
+            "node": "Count runs and project the month",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Count runs and project the month": {
+      "main": [
+        [
+          {
+            "node": "Send email?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send email?": {
+      "main": [
+        [
+          {
+            "node": "Build HTML report",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "No warning, no email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build HTML report": {
+      "main": [
+        [
+          {
+            "node": "Email the report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": []
+}
