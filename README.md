@@ -7,9 +7,9 @@ It reads your runs through the n8n API, counts them per workflow for the current
 - runs used so far, out of your plan's limit, and the projected total for the cycle
 - the date you would reach the limit at the current pace
 - the workflows that use the most runs, with their share and the last 7 days
-- a tip next to each heavy workflow: schedules that fire every few minutes, polling triggers, and workflows whose failed runs also count
+- a tip next to each heavy workflow: schedules that fire every few minutes, and workflows whose failed runs still count
 - a 14-day chart
-- manual test runs and sub-workflow runs, counted apart from the total
+- manual test runs, sub-workflow runs and error workflow runs kept out of the total, because n8n doesn't count them toward your plan
 
 It is **read-only** and uses **no AI**.
 
@@ -27,7 +27,7 @@ Where the runs go               Runs   Share   Last 7 days
 Inbox poller                    1,000   66%    434
   Its schedule fires about 21,600 times a month. If hourly is enough, that drops to 720.
 Orders webhook                    522   34%    225
-  120 of its runs failed. Failed runs count too, so fixing it saves runs.
+  120 of its 522 runs failed. A run counts once it starts, so fixing the failures saves runs.
 ```
 
 ## Setup (5 minutes)
@@ -56,7 +56,7 @@ Orders webhook                    522   34%    225
 ## Good to know
 
 - Counts come from the runs n8n has saved. Runs that n8n already pruned, and successful runs of workflows set not to save them, are missing. The email names those workflows.
-- Plans differ in what they count. Check yours, and use the manual and sub-workflow numbers in the email to match it.
+- What counts follows [n8n's docs on executions](https://docs.n8n.io/build/understand-workflows/understand-executions): production runs count; manual test runs, sub-workflow runs (only the parent counts) and error workflow runs don't. Check your own plan too.
 
 ## Requirements
 
